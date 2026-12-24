@@ -1,0 +1,6 @@
+{
+  "name": "DubLink",
+  "description": "Attach to any game and hear in-game dialogue translated live into your native language with real-time speech-to-speech dubbing, smart audio ducking, and custom game glossaries.",
+  "requestFramePermissions": ["microphone", "display-capture"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
