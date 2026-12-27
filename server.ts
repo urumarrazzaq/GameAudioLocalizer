@@ -357,6 +357,7 @@ async function startServer() {
   wss.on("connection", (clientWs: WebSocket) => {
     let liveSession: Awaited<ReturnType<typeof liveAi.live.connect>> | null = null;
     let isClosing = false;
+    let activeSessionId = 0;
 
     const sendJson = (payload: Record<string, unknown>) => {
       if (clientWs.readyState === WebSocket.OPEN) {
@@ -365,6 +366,7 @@ async function startServer() {
     };
 
     const closeLiveSession = () => {
+      activeSessionId += 1;
       if (liveSession) {
         try {
           liveSession.close();
@@ -378,6 +380,7 @@ async function startServer() {
     clientWs.on("message", async (rawData) => {
       let msg: {
         type?: string;
+        ts?: number;
         targetLanguageCode?: string;
         voiceName?: string;
         echoTargetLanguage?: boolean;
@@ -390,6 +393,11 @@ async function startServer() {
         return;
       }
 
+      if (msg.type === "ping" && typeof msg.ts === "number") {
+        sendJson({ type: "pong", ts: msg.ts });
+        return;
+      }
+
       if (msg.type === "stop") {
         closeLiveSession();
         sendJson({ type: "status", status: "stopped" });
@@ -398,6 +406,9 @@ async function startServer() {
 
       if (msg.type === "start") {
         closeLiveSession();
+        const mySessionId = activeSessionId;
+        let sentLiveStatus = false;
+
         const targetLanguageCode = (msg.targetLanguageCode || "es").trim();
         const voiceName = (msg.voiceName || "mirror").trim();
         const systemInstruction = buildGlossaryInstruction(msg.glossary);
@@ -433,12 +444,13 @@ async function startServer() {
             config,
             callbacks: {
               onopen: () => {
-                if (!isClosing) {
+                if (!isClosing && mySessionId === activeSessionId && !sentLiveStatus) {
+                  sentLiveStatus = true;
                   sendJson({ type: "status", status: "live", targetLanguageCode });
                 }
               },
               onmessage: (message: LiveServerMessage) => {
-                if (isClosing) return;
+                if (isClosing || mySessionId !== activeSessionId) return;
                 const content = message.serverContent;
 
                 if (content?.interimInputTranscription?.text) {
@@ -475,7 +487,7 @@ async function startServer() {
                 }
               },
               onerror: (event: ErrorEvent) => {
-                if (!isClosing) {
+                if (!isClosing && mySessionId === activeSessionId) {
                   const formatted = formatGeminiError(
                     event?.error || event?.message || "Live translation stream error."
                   );
@@ -483,7 +495,7 @@ async function startServer() {
                 }
               },
               onclose: (event: CloseEvent) => {
-                if (!isClosing) {
+                if (!isClosing && mySessionId === activeSessionId) {
                   liveSession = null;
                   sendJson({
                     type: "status",
@@ -495,16 +507,25 @@ async function startServer() {
             },
           });
 
-          if (isClosing) {
-            session.close();
+          if (isClosing || mySessionId !== activeSessionId) {
+            try {
+              session.close();
+            } catch {
+              // ignore
+            }
             return;
           }
           liveSession = session;
-          sendJson({ type: "status", status: "live", targetLanguageCode });
+          if (!sentLiveStatus) {
+            sentLiveStatus = true;
+            sendJson({ type: "status", status: "live", targetLanguageCode });
+          }
         } catch (err) {
-          const formatted = formatGeminiError(err);
-          sendJson({ type: "error", message: formatted.message });
-          sendJson({ type: "status", status: "error" });
+          if (mySessionId === activeSessionId) {
+            const formatted = formatGeminiError(err);
+            sendJson({ type: "error", message: formatted.message });
+            sendJson({ type: "status", status: "error" });
+          }
         }
         return;
       }

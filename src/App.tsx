@@ -11,13 +11,15 @@ import {
   Monitor,
   Play,
   RefreshCw,
+  ShieldCheck,
   Square,
   Subtitles,
   Trash2,
   Volume2,
   VolumeX,
 } from "lucide-react";
-import { GameAudioBridge } from "./lib/audioBridge";
+import { GameAudioBridge, type LatencyMetrics } from "./lib/audioBridge";
+import type { RecordedSessionAudio } from "./lib/audioEncoders";
 import {
   DEFAULT_GAME_PROFILES,
   TARGET_LANGUAGES,
@@ -35,6 +37,8 @@ import type {
   VoiceOption,
 } from "./lib/types";
 import { AudioMeter } from "./components/AudioMeter";
+import { LatencyMonitor } from "./components/LatencyMonitor";
+import { SessionRecorder } from "./components/SessionRecorder";
 import { ClipDubberView } from "./components/ClipDubberView";
 import { GlossaryView } from "./components/GlossaryView";
 import { SetupGuideView } from "./components/SetupGuideView";
@@ -97,11 +101,32 @@ export default function App() {
     typeof savedPrefs.duckAmount === "number" ? savedPrefs.duckAmount : 0.72
   );
   const [muteDub, setMuteDub] = useState<boolean>(false);
+  const [echoShield, setEchoShield] = useState<boolean>(
+    typeof savedPrefs.echoShield === "boolean" ? savedPrefs.echoShield : true
+  );
+  const [monitorCapturedAudio, setMonitorCapturedAudio] = useState<boolean>(
+    typeof savedPrefs.monitorCapturedAudio === "boolean"
+      ? savedPrefs.monitorCapturedAudio
+      : false
+  );
+  const [noiseGateDb, setNoiseGateDb] = useState<number>(
+    typeof savedPrefs.noiseGateDb === "number" ? savedPrefs.noiseGateDb : -44
+  );
 
   // Runtime state
   const [status, setStatus] = useState<BridgeStatus>("idle");
   const [isDucking, setIsDucking] = useState<boolean>(false);
   const [errorMessage, setErrorMessage] = useState<string>("");
+  const [loopNotice, setLoopNotice] = useState<string>("");
+  const [latencyMetrics, setLatencyMetrics] = useState<LatencyMetrics>({
+    rttMs: null,
+    jitterMs: null,
+    dubLatencyMs: null,
+    rttHistory: [],
+  });
+  const [isRecording, setIsRecording] = useState<boolean>(false);
+  const [recordingDurationSec, setRecordingDurationSec] = useState<number>(0);
+  const [recordedAudio, setRecordedAudio] = useState<RecordedSessionAudio | null>(null);
   const [transcript, setTranscript] = useState<TranscriptEntry[]>([]);
   const [currentOriginal, setCurrentOriginal] = useState<string>("");
   const [currentTranslated, setCurrentTranslated] = useState<string>("");
@@ -166,6 +191,9 @@ export default function App() {
           originalVolume,
           dubVolume,
           duckAmount,
+          echoShield,
+          monitorCapturedAudio,
+          noiseGateDb,
         })
       );
     } catch {
@@ -180,6 +208,9 @@ export default function App() {
     originalVolume,
     dubVolume,
     duckAmount,
+    echoShield,
+    monitorCapturedAudio,
+    noiseGateDb,
   ]);
 
   // Fetch voices and demo scenes
@@ -265,32 +296,61 @@ export default function App() {
         setCurrentOriginal(text);
       },
       onInputTranscript: (chunk) => {
-        // Start a fresh dialogue block if prior block already has translated output and a sentence gap occurs
         const trimmed = chunk.trim();
         if (!trimmed) return;
-        const needsNewBlock =
-          activeTranslatedRef.current.length > 60 &&
-          activeOriginalRef.current.length > 40;
-        if (needsNewBlock) {
-          activeEntryIdRef.current = null;
-          activeOriginalRef.current = trimmed;
-          activeTranslatedRef.current = "";
-        } else {
-          activeOriginalRef.current = activeOriginalRef.current
-            ? `${activeOriginalRef.current} ${trimmed}`
-            : trimmed;
+        const normNew = trimmed.toLowerCase().replace(/[^\p{L}\p{N}\s]+/gu, "").trim();
+        const normPrev = activeOriginalRef.current
+          .toLowerCase()
+          .replace(/[^\p{L}\p{N}\s]+/gu, "")
+          .trim();
+        if (normNew && normPrev && (normPrev === normNew || normPrev.endsWith(normNew))) {
+          return;
         }
+        activeOriginalRef.current = activeOriginalRef.current
+          ? `${activeOriginalRef.current} ${trimmed}`
+          : trimmed;
         setCurrentOriginal(activeOriginalRef.current);
         upsertActiveEntry(activeOriginalRef.current, activeTranslatedRef.current);
       },
       onOutputTranscript: (chunk) => {
         const trimmed = chunk.trim();
         if (!trimmed) return;
+        const normNew = trimmed.toLowerCase().replace(/[^\p{L}\p{N}\s]+/gu, "").trim();
+        const normPrev = activeTranslatedRef.current
+          .toLowerCase()
+          .replace(/[^\p{L}\p{N}\s]+/gu, "")
+          .trim();
+        if (normNew && normPrev && (normPrev === normNew || normPrev.endsWith(normNew))) {
+          return;
+        }
         activeTranslatedRef.current = activeTranslatedRef.current
           ? `${activeTranslatedRef.current} ${trimmed}`
           : trimmed;
         setCurrentTranslated(activeTranslatedRef.current);
         upsertActiveEntry(activeOriginalRef.current, activeTranslatedRef.current);
+      },
+      onTurnComplete: () => {
+        // Seal completed dialogue turn so the next spoken line starts a fresh block cleanly
+        if (activeOriginalRef.current || activeTranslatedRef.current) {
+          activeEntryIdRef.current = null;
+          activeOriginalRef.current = "";
+          activeTranslatedRef.current = "";
+        }
+      },
+      onLoopSuppressed: () => {
+        setLoopNotice("Feedback loop detected and cleared automatically.");
+        window.setTimeout(() => setLoopNotice(""), 4500);
+      },
+      onMetrics: (metrics) => {
+        setLatencyMetrics(metrics);
+      },
+      onRecordingTick: (durationSec) => {
+        setRecordingDurationSec(durationSec);
+      },
+      onRecordingReady: (recording) => {
+        setIsRecording(false);
+        setRecordedAudio(recording);
+        setRecordingDurationSec(recording.durationSec);
       },
       onError: (message) => {
         setErrorMessage(message);
@@ -318,8 +378,19 @@ export default function App() {
       dubVolume,
       duckAmount,
       muteDub,
+      echoShield,
+      monitorCapturedAudio,
+      noiseGateDb,
     });
-  }, [originalVolume, dubVolume, duckAmount, muteDub]);
+  }, [
+    originalVolume,
+    dubVolume,
+    duckAmount,
+    muteDub,
+    echoShield,
+    monitorCapturedAudio,
+    noiseGateDb,
+  ]);
 
   // Auto-scroll transcript log
   useEffect(() => {
@@ -335,6 +406,9 @@ export default function App() {
     dubVolume,
     duckAmount,
     muteDub,
+    echoShield,
+    monitorCapturedAudio,
+    noiseGateDb,
   });
 
   const resetActiveLine = () => {
@@ -603,7 +677,7 @@ export default function App() {
         {activeTab === "live" && (
           <div className="max-w-[1360px] mx-auto px-6 py-7 flex flex-col gap-6">
             {/* Compact Hero / Context Row */}
-            <div className="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-3">
+            <div className="flex flex-col lg:flex-row lg:items-end lg:justify-between gap-4">
               <div className="flex flex-col gap-1">
                 <h1 className="font-display text-2xl sm:text-3xl font-semibold tracking-tight text-white">
                   Live Game Audio Bridge
@@ -613,30 +687,41 @@ export default function App() {
                   <span className="text-neutral-200">{selectedLanguage.name}</span>.
                 </p>
               </div>
-              <div className="flex items-center gap-2 text-xs text-neutral-400 shrink-0">
-                {status === "live" && (
-                  <span
-                    className="w-2 h-2 rounded-full bg-emerald-400"
-                    aria-hidden="true"
-                  />
-                )}
-                <span>
-                  {status === "live"
-                    ? `Streaming live to ${selectedLanguage.name}`
-                    : status === "connecting"
-                    ? "Opening live translation stream…"
-                    : status === "error"
-                    ? "Connection error"
-                    : "Ready to attach"}
-                </span>
-                {isDucking && status === "live" && (
-                  <>
-                    <span aria-hidden="true" className="text-neutral-600">
-                      ·
-                    </span>
-                    <span className="text-amber-400">Ducking active</span>
-                  </>
-                )}
+              <div className="flex flex-col items-start lg:items-end gap-2 shrink-0">
+                <LatencyMonitor status={status} metrics={latencyMetrics} />
+                <div className="flex items-center gap-2 text-xs text-neutral-400">
+                  {status === "live" && (
+                    <span
+                      className="w-2 h-2 rounded-full bg-emerald-400"
+                      aria-hidden="true"
+                    />
+                  )}
+                  <span>
+                    {status === "live"
+                      ? `Streaming live to ${selectedLanguage.name}`
+                      : status === "connecting"
+                      ? "Opening live translation stream…"
+                      : status === "error"
+                      ? "Connection error"
+                      : "Ready to attach"}
+                  </span>
+                  {isDucking && status === "live" && (
+                    <>
+                      <span aria-hidden="true" className="text-neutral-600">
+                        ·
+                      </span>
+                      <span className="text-amber-400">Ducking active</span>
+                    </>
+                  )}
+                  {loopNotice && (
+                    <>
+                      <span aria-hidden="true" className="text-neutral-600">
+                        ·
+                      </span>
+                      <span className="text-emerald-400">{loopNotice}</span>
+                    </>
+                  )}
+                </div>
               </div>
             </div>
 
@@ -1020,6 +1105,86 @@ export default function App() {
                         className="studio-slider w-full"
                       />
                     </label>
+
+                    <label className="flex flex-col gap-2">
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="text-neutral-300">Input Noise Gate</span>
+                        <span className="font-mono tabular-nums text-neutral-400">
+                          {noiseGateDb <= -60 ? "Off" : `${noiseGateDb} dB`}
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={-60}
+                        max={-20}
+                        step={1}
+                        value={noiseGateDb}
+                        onChange={(e) => setNoiseGateDb(Number(e.target.value))}
+                        className="studio-slider studio-slider-slate w-full"
+                      />
+                    </label>
+
+                    <div className="pt-2 border-t border-white/[0.06] flex flex-col gap-2.5">
+                      <label className="flex items-start gap-2.5 text-xs text-neutral-300 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={echoShield}
+                          onChange={(e) => setEchoShield(e.target.checked)}
+                          className="accent-amber-500 rounded mt-0.5 cursor-pointer"
+                        />
+                        <span className="flex flex-col gap-0.5">
+                          <span className="inline-flex items-center gap-1.5 font-medium text-neutral-200">
+                            <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
+                            Echo Shield (stop repeating loops)
+                          </span>
+                          <span className="text-neutral-500 leading-relaxed">
+                            Mutes input while the dub speaks and enables echo cancellation to stop self-feedback.
+                          </span>
+                        </span>
+                      </label>
+
+                      {captureMode !== "demo" && (
+                        <label className="flex items-start gap-2.5 text-xs text-neutral-300 cursor-pointer select-none">
+                          <input
+                            type="checkbox"
+                            checked={monitorCapturedAudio}
+                            onChange={(e) => setMonitorCapturedAudio(e.target.checked)}
+                            className="accent-amber-500 rounded mt-0.5 cursor-pointer"
+                          />
+                          <span className="flex flex-col gap-0.5">
+                            <span className="font-medium text-neutral-200">
+                              Monitor captured game audio
+                            </span>
+                            <span className="text-neutral-500 leading-relaxed">
+                              Leave off if you already hear the game directly, otherwise audio doubles and echoes.
+                            </span>
+                          </span>
+                        </label>
+                      )}
+                    </div>
+
+                    <SessionRecorder
+                      isLive={status === "live"}
+                      isRecording={isRecording}
+                      recordingDurationSec={recordingDurationSec}
+                      recordedAudio={recordedAudio}
+                      languageCode={selectedLanguage.code}
+                      onStartRecording={() => {
+                        if (bridgeRef.current?.startRecording()) {
+                          setRecordedAudio(null);
+                          setRecordingDurationSec(0);
+                          setIsRecording(true);
+                        }
+                      }}
+                      onStopRecording={() => {
+                        bridgeRef.current?.stopRecording();
+                        setIsRecording(false);
+                      }}
+                      onDiscardRecording={() => {
+                        setRecordedAudio(null);
+                        setRecordingDurationSec(0);
+                      }}
+                    />
                   </div>
                 </section>
               </div>
